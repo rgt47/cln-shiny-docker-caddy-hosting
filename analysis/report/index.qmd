@@ -225,6 +225,15 @@ before the server starts.
 For a new deployment, pin the base image to whatever `rocker/shiny`
 tag is current at build time rather than reusing an old pin verbatim.
 
+::: {.callout-warning}
+The `rocker/shiny` image used above comes from a repository that was
+archived in 2022, and the tag `4.2.0` is old. The deployment recorded in
+[Method B](#method-b) below instead runs `shiny::runApp()` inside a
+`rocker/r-ver` image, as a non-root user, with the packages restored from an
+`renv.lock` file. That avoids Shiny Server, which runs as root, and
+keeps the image to what the app needs.
+:::
+
 Build and test the image locally:
 
 ```sh
@@ -272,12 +281,13 @@ basic authentication, in about a dozen lines:
 ```{r echo=TRUE, eval=FALSE}
 #| code-fold: true
 #| code-summary: "show the `Caddyfile` code"
-# Generate a bcrypt password hash first:
-# > caddy hash-password --plaintext <password>
+# Generate a bcrypt password hash first, reading the password from
+# standard input so it stays out of the shell history:
+# > printf '%s\n' "$PASSWORD" | caddy hash-password
 
 example.org {
-    basicauth /power1/* {
-        analyst $2a$14$Zkx19XLiW6VYouLHR5NmfOFU0z2GTNmpkT/5qqR7hx4IjWJPDhjvG
+    basic_auth /power1/* {
+        analyst <bcrypt-hash-goes-here>
     }
     root * /srv
     handle_path /power1/* {
@@ -292,16 +302,24 @@ Three things happen here:
 1. **`example.org`** is the site block. Supplying a bare domain name
    is sufficient for Caddy to request a certificate from Let's
    Encrypt on first start and renew it automatically thereafter.
-2. **`basicauth /power1/*`** requires HTTP basic auth credentials for
+2. **`basic_auth /power1/*`** requires HTTP basic auth credentials for
    any request under `/power1/`, checked against a bcrypt hash
-   generated once with `caddy hash-password`.
+   generated once with `caddy hash-password`. The directive was named
+   `basicauth` before Caddy 2.8.0; the current name is `basic_auth`.
+   An earlier version of this post printed a real-looking bcrypt hash
+   here, which has been replaced by a placeholder. A hash is slow to
+   crack but is not meant to be published.
 3. **`handle_path /power1/*`** strips the `/power1` prefix and
    forwards the remaining path to `power1:3838`, the Shiny container's
    hostname and port inside the Compose network.
 
 ::: {.callout-warning}
 Never commit a plaintext password to the Caddyfile. Generate the
-bcrypt hash with `caddy hash-password` and commit only the hash.
+bcrypt hash with `caddy hash-password`. Passing the password with
+`--plaintext` puts it in the shell history and the process list, so read
+it from standard input instead. [Method B](#method-b) also keeps the
+hashes out of the repository entirely, in a file that exists only on the
+server.
 :::
 
 
@@ -355,6 +373,26 @@ volumes:
   caddy_data:
   caddy_config:
 ```
+
+::: {.callout-warning}
+Several details in the file above are out of date. These are the changes
+the December 2026 run in [Method B](#method-b) made, each checked against
+current documentation or by running it:
+
+- The Caddy tag `2.6.4-alpine` is old; tags are now `2.11.x`. Pin a
+  minor version and avoid `latest` in production.
+- The top-level `version: "3.7"` key is no longer used by Compose and
+  can be dropped.
+- Mount a directory at `/etc/caddy`, not a single file, so Caddy can
+  reload the Caddyfile reliably.
+- Publish `443:443/udp` as well, for HTTP/3.
+- Caddy does not read `HOST` or `EMAIL` from the environment. The email
+  for certificate notices is a global option in the Caddyfile, set here
+  with an environment placeholder.
+- Watchtower needs the Docker socket mounted into a container. That gives
+  the container control of the host's Docker, so it is a real security
+  cost, and Method B does not use Watchtower.
+:::
 
 The `power1` service exposes port 3838 internally only; it is never
 published to the host directly, only reachable through `caddy`'s
@@ -446,6 +484,274 @@ at the cost of losing an explicit version history.
 :::
 
 
+# Method B: A Deployment Run and Checked in December 2026 {#method-b}
+
+This section records a second deployment, run on 9 December 2026 on the
+server described in [Provisioning AWS EC2
+Instances](../cln-aws-ec2-provisioning/#method-c). Every command shown was
+executed, and the result of each check is stated. The app is a larger Shiny
+app packaged in an R package, in a private repository, with its engine
+package in a second private repository. Host names, user names, addresses
+and image names below are placeholders. The aim is a different path from
+Steps 1 to 7: no registry, no Watchtower, one login per person, secrets
+that never enter git, and a staging certificate before a production one.
+
+## Step B1: Build a serving image
+
+The image starts from `rocker/r-ver`, pinned by digest, installs system
+libraries the packages need at run time, restores the packages from
+`renv.lock` using a dated Posit Package Manager snapshot, installs the app
+package, and runs as a non-root user:
+
+```sh
+FROM rocker/r-ver:4.6.0@sha256:<digest>
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      libuv1t64 libfontconfig1 libfreetype6 libpng16-16t64 \
+      libjpeg-turbo8 libtiff6 libharfbuzz0b libfribidi0 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN R -e "install.packages('renv')"
+COPY renv.lock /tmp/renv.lock
+RUN --mount=type=secret,id=engine_pat \
+    GITHUB_PAT="$(cat /run/secrets/engine_pat)" \
+    R -e "renv::restore(lockfile = '/tmp/renv.lock', \
+      library = '/usr/local/lib/R/site-library', prompt = FALSE)"
+
+COPY DESCRIPTION NAMESPACE /src/app/
+COPY R /src/app/R
+COPY man /src/app/man
+COPY inst/app /src/app/inst/app
+RUN R CMD INSTALL --no-docs /src/app && rm -rf /src
+
+RUN useradd --create-home --shell /usr/sbin/nologin app
+USER app
+EXPOSE 3838
+CMD ["Rscript", "-e", "app::run_app(host = '0.0.0.0', port = 3838)"]
+```
+
+Three points about this file:
+
+- `runApp()` listens on `127.0.0.1` by default, which a container
+  cannot expose, so the command sets `host = '0.0.0.0'`. Only Caddy
+  publishes a port; the Shiny port stays on the Compose network.
+- The engine package lives in a private repository, so `renv::restore()`
+  needs a token that can read it. A BuildKit secret mounts the token for
+  that one step only, and the Dockerfile does not store it in a layer. I
+  read the Dockerfile to confirm this but did not scan the image layers.
+- The first build failed because `rocker/r-ver` lacks `libuv`, which the
+  `fs` package needs to load. The `apt-get` line above was added after
+  that failure.
+
+Build for the target architecture, passing the token as a secret from an
+environment variable:
+
+```sh
+docker build --platform linux/amd64 -f deploy/Dockerfile \
+  --secret id=engine_pat,env=ENGINE_PAT --build-arg GIT_SHA=<sha> \
+  -t app:<sha> .
+```
+
+The build exited 0 and the image was 1.52 GB. The `renv` log opened with a
+notice that `cmake`, `libicu-dev`, `libuv1-dev` and `zlib1g-dev` were
+missing. All packages installed as prebuilt binaries and the image ran, so
+the notice was informational here. A package that the engine loads only at
+run time must appear in the lockfile too: an earlier image lacked them and
+one tab of the app failed with 'needs the package clubSandwich'.
+
+## Step B2: Copy the image without a registry
+
+```sh
+docker save app:<sha> | gzip | \
+  ssh -i ~/.ssh/app-key.pem ubuntu@SERVER 'gunzip | docker load'
+```
+
+This moves the image over the SSH connection and needs no registry, no
+token on the server and no extra port. It is slow for a large image, so it
+suits a first deploy or a rare update. A registry becomes worth its cost
+when updates are frequent or a CI job must deploy.
+
+## Step B3: Caddyfile and Compose file
+
+The Caddyfile reads the certificate contact and the certificate authority
+from the environment, and the logins from the environment as well:
+
+```text
+{
+	email {$ACME_EMAIL}
+	acme_ca {$ACME_CA}
+}
+
+app.rgtlab.org {
+	encode zstd gzip
+	basic_auth {
+		{env.AUTH_USER_1} {env.AUTH_HASH_1}
+		{env.AUTH_USER_2} {env.AUTH_HASH_2}
+	}
+	reverse_proxy app:3838
+}
+```
+
+The two placeholder forms differ. `{$VAR}` is replaced when the Caddyfile
+is parsed. `{env.VAR}` is replaced when the configuration loads. In a
+check, a dummy value for a hash was accepted by the Caddyfile parser and
+then rejected at load time with 'illegal base64 data', which shows the hash
+is decoded at load. Validate with a real hash, using the pinned image:
+
+```sh
+docker run --rm --platform linux/amd64 \
+  -v "$PWD/conf:/etc/caddy:ro" \
+  -e ACME_EMAIL=you@example.org \
+  -e ACME_CA=https://acme-staging-v02.api.letsencrypt.org/directory \
+  -e AUTH_USER_1=user1 -e AUTH_USER_2=user2 \
+  -e AUTH_HASH_1="$HASH" -e AUTH_HASH_2="$HASH" \
+  caddy:2.11-alpine caddy validate --config /etc/caddy/Caddyfile
+```
+
+The last line of the output was 'Valid configuration'. The Compose file:
+
+```yaml
+services:
+  app:
+    image: app:${TAG:?set TAG to the image tag}
+    restart: unless-stopped
+    expose: ['3838']
+    mem_limit: 1200m
+    cpus: 1.5
+  caddy:
+    image: caddy:2.11-alpine
+    restart: unless-stopped
+    ports: ['80:80', '443:443', '443:443/udp']
+    env_file: ./secrets/auth.env
+    environment:
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL}
+      ACME_CA: ${ACME_CA:-https://acme-v02.api.letsencrypt.org/directory}
+    volumes:
+      - ./conf:/etc/caddy
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on: [app]
+volumes:
+  caddy_data:
+  caddy_config:
+```
+
+`docker compose config` accepted the file. The memory and CPU limits are
+starting values for a 2 GB host and were not tuned.
+
+## Step B4: One login per person, hashes outside git
+
+Generate one long random password per person, hash each with Caddy, and
+write only the hashes to a file that stays on the machine:
+
+```sh
+pw=$(openssl rand -base64 36 | tr -d '/+=\n' | cut -c1-24)
+printf '%s\n' "$pw" | docker run --rm -i --platform linux/amd64 \
+  caddy:2.11-alpine caddy hash-password
+```
+
+Each hash was 60 characters and began `$2a$`, which is bcrypt. Write the
+file with the hashes in single quotes, as noted in the pitfalls above:
+
+```sh
+printf "AUTH_USER_1=user1\nAUTH_HASH_1='%s'\n" "$hash1" >  secrets/auth.env
+printf "AUTH_USER_2=user2\nAUTH_HASH_2='%s'\n" "$hash2" >> secrets/auth.env
+chmod 600 secrets/auth.env
+```
+
+The directory is listed in `.gitignore`, and `git check-ignore -v` confirmed
+that the file is ignored. Deliver each password to its owner through a
+channel other than the one that carries the URL. The passwords exist
+nowhere on disk in this setup.
+
+## Step B5: Deploy on the staging CA, then switch to production
+
+The server keeps a small `.env` file for Compose with the image tag, the
+contact address and the certificate authority. Start with the Let's Encrypt
+staging endpoint, because production rate-limits repeated failures:
+
+```sh
+printf 'TAG=%s\nACME_EMAIL=%s\nACME_CA=%s\n' \
+  "<sha>" "you@example.org" \
+  "https://acme-staging-v02.api.letsencrypt.org/directory" > ~/deploy/.env
+cd ~/deploy && docker compose up -d && docker compose ps
+```
+
+Both containers started. Only Caddy showed published ports. Then, from a
+workstation, with no login:
+
+```sh
+curl -skI https://app.rgtlab.org | head -6
+```
+
+The response was `HTTP/2 401` with a `www-authenticate: Basic` header,
+and the Caddy log recorded that the HTTP-01 challenge was solved and that
+a certificate was obtained, with `basic_auth` already in place. The `-k`
+flag was needed only because the staging certificate is not trusted.
+
+To switch to the production authority, change one line in the server's
+`.env` and recreate the stack. Docker recreated only the Caddy container,
+because only its environment changed:
+
+```sh
+sed 's#^ACME_CA=.*#ACME_CA=https://acme-v02.api.letsencrypt.org/directory#' \
+  .env > .env.new && mv .env.new .env
+docker compose up -d
+```
+
+Once the first request worked without `-k`, the trusted certificate was
+serving. The issuer was Let's Encrypt and the expiry was three months
+later, which matches Let's Encrypt's validity period.
+
+## Step B6: Checks that were run
+
+| Check | Command | Result |
+|:------|:--------|:-------|
+| Login required | `curl -sk -o /dev/null -w '%{http_code}' URL` | 401 |
+| Wrong password | `curl -K -` with a wrong credential | 401 |
+| Each right password | `curl -K -` with the real credential | 200 for both people |
+| Page served | fetch the page with a login, read `<title>` | the app's title |
+| Shiny port closed | `curl -m 8 http://SERVER:3838` | timed out |
+| WebSocket handshake | upgrade request to `/websocket/` with a login | 101 |
+| Same, no login | the same request without credentials | 401 |
+| Certificate survives a restart | `docker compose restart caddy`, count log lines | no new 'certificate obtained' line |
+| Existing site unaffected | request the apex domain | unchanged, HTTP 200 |
+
+Pass the credential to `curl` through `-K -` reading from standard
+input, so it does not appear in the process list or the shell history. A
+handful of points on reading this table:
+
+- The right-password result also shows that each hash matches its password.
+- A timeout, not a refusal, on port 3838 means the security group drops the
+  packets. The port is closed to outsiders either way.
+- The WebSocket check shows that `basic_auth` does not block the handshake
+  when `curl` sends the credential on the upgrade request. It does not show
+  that a browser re-sends its cached credential on the upgrade. That needs
+  a browser session with the network panel open.
+- The restart check is a count of log lines, not a comparison of the
+  certificate's fingerprint before and after.
+- After startup, with one idle session, the app container used about 238
+  MiB and Caddy about 10 MiB.
+
+## What Method B does not show
+
+- A browser session through the password prompt, including the WebSocket
+  upgrade in the network panel. This is the main open item.
+- Two people running simulations at the same time. R is single-threaded, so
+  the app starts long computations in a background process, but responsiveness
+  under load was not measured.
+- A search of the repository and the image layers for the hashes and
+  passwords. The hashes were written only to an ignored file, but the search
+  itself was not run.
+- Automatic redeploy after a passing CI run. A design exists (build in
+  GitHub Actions, push to a private registry, pull on the server), but none
+  of it has been built. Pulling a private image from GitHub's registry needs a
+  classic personal access token, which cannot be limited to one
+  repository, and that token would sit on the server.
+- Any claim about the app's statistical results. The deployment shows
+  that the app serves and that each analysis engine runs, not that its
+  output is correct.
+
 ![A weathered wooden pier above calm water.](media/images/ambiance2.jpg){.img-fluid height=3.5in}
 
 # Daily Workflow
@@ -490,11 +796,24 @@ at the cost of losing an explicit version history.
    restarting the stack; there is no single source of truth for the
    hostname in this minimal setup.
 
-7. **An `.pem` platform mismatch produces a container that starts and
-   immediately exits.** On Apple Silicon, forgetting `--platform
-   linux/amd64` during the build produces an image that runs locally
-   under emulation but may behave differently once deployed to an
-   amd64 server. Always build for the target platform explicitly.
+7. **A platform mismatch can produce a container that fails on the
+   server.** On Apple Silicon, forgetting `--platform linux/amd64` during
+   the build produces an arm64 image, and an amd64 server cannot run it.
+   An image built with the flag runs locally under emulation, so its
+   timings can differ from the server's. Always build for the target
+   platform explicitly.
+
+8. **A bcrypt hash contains `$` characters.** In a Compose `env_file`,
+   write the value in single quotes, as in `AUTH_HASH_1='$2a$14$...'`,
+   or Compose treats the `$` sequences as variable references.
+   `docker compose config` prints a literal `$` as `$$`, which looks
+   wrong but is its escaped display form.
+
+9. **The staging CA first, then production.** A request without a login
+   returns 401 under both, so the status code does not tell them apart.
+   The `-k` flag on `curl` is needed only while the staging certificate
+   is in place, and a request that works without `-k` shows the trusted
+   production certificate is serving.
 
 
 # Uninstall / Rollback
@@ -647,23 +966,23 @@ changed.
 
 | Component | Version |
 |:----------|:--------|
-| Base image | rocker/shiny:4.2.0 |
-| Caddy | 2.6.4-alpine |
-| Docker Compose | v2.x |
-| Watchtower | containrrr/watchtower (latest) |
-| Last verified | 2026-08-28 |
+| Base image, Steps 1 to 7 | rocker/shiny:4.2.0 (not re-run; see below) |
+| Base image, Method B | rocker/r-ver:4.6.0, pinned by digest |
+| Caddy, Steps 1 to 7 | 2.6.4-alpine (not re-run; see below) |
+| Caddy, Method B | 2.11-alpine |
+| Docker, Compose (server, Method B) | Docker 29.10.1, Compose v5.8.1 |
+| Watchtower | not used in Method B |
+| Last verified | Steps 1 to 7: not re-run; Method B: 2026-12-09 |
 
 ::: {.callout-important}
-**Status.** The application build, the Caddyfile syntax, and
-the `docker-compose.yml` structure in this post are adapted from a
-working deployment I ran previously against GitLab's container
-registry and a `rgtlab.org` domain. For this post the registry
-examples were updated to GitHub Container Registry to match this
-site's own infrastructure, and the domain and credentials were
-genericized to `example.org` placeholders. The adapted configuration
-has not been re-run end to end against a fresh server as part of
-writing this post; verify each step against a current server before
-relying on it for a real deployment.
+**Status.** The sections up to Step 7 are adapted from a deployment I ran
+previously against GitLab's container registry, with the registry
+examples changed to GitHub Container Registry and the domain and
+credentials replaced by `example.org` placeholders. Those steps have not
+been re-run end to end, and several details are marked out of date above.
+[Method B](#method-b) records a different deployment, run on 9 December
+2026 against a fresh server, with a result stated for each command. It
+does not use Watchtower or a registry.
 :::
 
 To reproduce the deployment from scratch:
