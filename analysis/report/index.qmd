@@ -733,6 +733,64 @@ handful of points on reading this table:
 - After startup, with one idle session, the app container used about 238
   MiB and Caddy about 10 MiB.
 
+## Step B7: Reset the passwords later
+
+A password reset is a small script, because the hashes live in one file and
+Caddy reads them at start. The script draws two new passwords, hashes them,
+replaces the file on the laptop and the server, and recreates only the Caddy
+container, so the app keeps running:
+
+```sh
+#!/bin/bash
+set -euo pipefail
+host=${1:?server address}
+env_file=secrets/auth.env
+key=$HOME/.ssh/server.pem
+user1=$(grep '^AUTH_USER_1=' "$env_file" | cut -d= -f2)
+user2=$(grep '^AUTH_USER_2=' "$env_file" | cut -d= -f2)
+pw1=$(openssl rand -base64 18 | tr -d '/+=' | cut -c1-20)
+pw2=$(openssl rand -base64 18 | tr -d '/+=' | cut -c1-20)
+hash_pw() {
+  docker run --rm --platform linux/amd64 caddy:2.11-alpine \
+    caddy hash-password --plaintext "$1"
+}
+cp -p "$env_file" "$env_file.bak"
+umask 077
+printf "AUTH_USER_1=%s\nAUTH_HASH_1='%s'\nAUTH_USER_2=%s\nAUTH_HASH_2='%s'\n" \
+  "$user1" "$(hash_pw "$pw1")" "$user2" "$(hash_pw "$pw2")" > "$env_file.new"
+mv "$env_file.new" "$env_file"
+scp -i "$key" "$env_file" "ubuntu@$host:deploy/secrets/auth.env"
+ssh -i "$key" "ubuntu@$host" "chmod 600 ~/deploy/secrets/auth.env \
+  && cd ~/deploy && docker compose up -d --force-recreate caddy"
+echo "$user1: $pw1"
+echo "$user2: $pw2"
+```
+
+Recreating the container is needed because Compose reads `env_file` only when
+it creates the container, so a plain `restart` would keep the old hashes. The
+plaintext passwords are printed once and not stored. The previous file is kept
+as `auth.env.bak`.
+
+After the run on the deployed server, these checks were made with `curl`:
+
+| Check | Result |
+|:------|:-------|
+| Each person, new password | 200 for both |
+| Page served | the app's title |
+| Wrong password | 401 |
+| Certificate issuer and expiry | unchanged (Let's Encrypt, same expiry date) |
+
+The unchanged issuer and expiry date mean the certificate survived the
+container recreation, because Caddy keeps it in a named volume. That is a
+comparison of two fields, not of the certificate fingerprint.
+
+Two things this does not show. The old passwords were never tested, because
+the person running the reset did not hold them, so it is inferred and not
+verified that they now fail. And the new passwords were printed to a terminal,
+so they sit in that terminal's scrollback and in any log of the session; if
+that record is not private, reset again and deliver the passwords from a
+terminal that is.
+
 ## What Method B does not show
 
 - A browser session through the password prompt, including the WebSocket
@@ -763,6 +821,7 @@ handful of points on reading this table:
 | Tail Caddy logs | `ssh example.org "docker compose logs -f caddy"` |
 | Force an immediate redeploy | `ssh example.org "docker compose pull && docker compose up -d"` |
 | Regenerate a basic-auth hash | `caddy hash-password --plaintext <password>` |
+| Reset both passwords | the script in Step B7 |
 | Stop the stack | `ssh example.org "docker compose down"` |
 
 
