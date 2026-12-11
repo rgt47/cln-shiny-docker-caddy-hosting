@@ -493,8 +493,10 @@ executed, and the result of each check is stated. The app is a larger Shiny
 app packaged in an R package, in a private repository, with its engine
 package in a second private repository. Host names, user names, addresses
 and image names below are placeholders. The aim is a different path from
-Steps 1 to 7: no registry, no Watchtower, one login per person, secrets
-that never enter git, and a staging certificate before a production one.
+Steps 1 to 7: no registry for the first deploy, no Watchtower, one login
+per person, secrets that never enter git, and a staging certificate before
+a production one. Step B8 adds a private registry for later updates; it has
+been written but not run.
 
 ## Step B1: Build a serving image
 
@@ -557,7 +559,16 @@ notice that `cmake`, `libicu-dev`, `libuv1-dev` and `zlib1g-dev` were
 missing. All packages installed as prebuilt binaries and the image ran, so
 the notice was informational here. A package that the engine loads only at
 run time must appear in the lockfile too: an earlier image lacked them and
-one tab of the app failed with 'needs the package clubSandwich'.
+one tab of the app failed with 'needs the package clubSandwich'. The same
+gap appeared again on 10 December: a new tab compared the app's power
+with the `pwr`, `PowerTOST`, `longpower` and `zzrctsim` packages, which the
+package lists only under Suggests. `renv::restore()` installs what the
+lockfile records and nothing else, so the deployed tab would have shown
+'unavailable' for those rows. I added seven records with
+`renv::record()` against the pinned snapshot (the four packages and three
+compiled dependencies) and the diff shows additions only. I have not yet
+rebuilt the image with them, so whether they install as prebuilt binaries is
+unverified.
 
 ## Step B2: Copy the image without a registry
 
@@ -791,6 +802,38 @@ so they sit in that terminal's scrollback and in any log of the session; if
 that record is not private, reset again and deliver the passwords from a
 terminal that is.
 
+## Step B8: A manual release path (written and checked locally, not run)
+
+Copying an image over SSH is slow for a 1.5 GB image. I added a workflow
+that GitHub runs on request, and two small scripts. Nothing here
+has run end to end, and the label says so.
+
+- `workflow_dispatch` only, so a push does not deploy. The workflow runs on
+  `main`, builds the same serving image for `linux/amd64`, passes the
+  engine token as a BuildKit secret, and pushes
+  `ghcr.io/<owner>/<repo>:<7-character-sha>` to a private package.
+- `release.sh <server>` runs on the laptop. It refuses to run unless `HEAD`
+  is the pushed tip of `main` and tracked files are clean, dispatches the
+  workflow, finds the run by commit SHA, waits with
+  `gh run watch --exit-status`, then runs `pull.sh <sha>` over the existing
+  SSH rule. Port 22 stays limited to one address, which is why the trigger
+  is SSH from the laptop and not a call from GitHub.
+- `pull.sh` runs on the server. It pulls the tag, rewrites `TAG`,
+  `IMAGE_REPO` and `PREV_IMAGE` in `.env`, and restarts only the app
+  container, so Caddy and its certificate volume are untouched.
+  `pull.sh --rollback` restores the previous image.
+- The Compose image line became `${IMAGE_REPO:-app}:${TAG}`, so the
+  copy-over-SSH path still works.
+
+What I checked: `bash -n` on both scripts, a YAML parse of the workflow,
+`docker compose config` with and without `IMAGE_REPO`, and a run of
+`pull.sh` against a stub `docker` (deploy, deploy, rollback), after which
+`.env` held the values I expected. What I did not check: a workflow run,
+the push to the registry, a pull on the server, or `release.sh` end to end.
+One step needs a person: the server must log in to `ghcr.io` once with a
+classic token that has `read:packages`, and that token then sits on the
+server.
+
 ## What Method B does not show
 
 - A browser session through the password prompt, including the WebSocket
@@ -801,11 +844,13 @@ terminal that is.
 - A search of the repository and the image layers for the hashes and
   passwords. The hashes were written only to an ignored file, but the search
   itself was not run.
-- Automatic redeploy after a passing CI run. A design exists (build in
-  GitHub Actions, push to a private registry, pull on the server), but none
-  of it has been built. Pulling a private image from GitHub's registry needs a
-  classic personal access token, which cannot be limited to one
-  repository, and that token would sit on the server.
+- Automatic redeploy after a passing CI run. Step B8 is a manual release
+  path, written and checked locally but never run end to end, and it is not
+  automatic: a person dispatches it. Pulling a private image from GitHub's
+  registry needs a classic personal access token, which cannot be limited
+  to one repository, and that token would sit on the server.
+- An image build with the lockfile that now includes the reference-method
+  packages (Step B1).
 - Any claim about the app's statistical results. The deployment shows
   that the app serves and that each analysis engine runs, not that its
   output is correct.
@@ -1041,7 +1086,8 @@ credentials replaced by `example.org` placeholders. Those steps have not
 been re-run end to end, and several details are marked out of date above.
 [Method B](#method-b) records a different deployment, run on 9 December
 2026 against a fresh server, with a result stated for each command. It
-does not use Watchtower or a registry.
+does not use Watchtower, and its first deploy uses no registry; the
+registry path in Step B8 has not been run.
 :::
 
 To reproduce the deployment from scratch:
