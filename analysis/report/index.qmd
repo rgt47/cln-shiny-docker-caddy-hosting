@@ -3,7 +3,7 @@ title: "Hosting a Shiny App in Production: Docker Compose, Caddy, and Automatic 
 author: "Ronald G. Thomas"
 date: "2026-08-28"
 categories: [docker, shiny, caddy, deployment]
-description: "Turning a running EC2 instance into a secure, continuously updated home for a Shiny app, using Docker Compose to wire together the application container, a Caddy reverse proxy with automatic HTTPS, and Watchtower for zero-touch redeploys."
+description: "Turning a running EC2 instance into a secure, continuously updated home for a Shiny app, using Docker Compose to wire together the application container, a Caddy reverse proxy with automatic HTTPS, and a systemd timer that applies new images."
 image: "media/images/hero.jpg"
 document-type: "blog"
 draft: false
@@ -55,11 +55,10 @@ its own set of decisions, not a footnote to provisioning.
 
 This post documents that path end to end: a minimal Dockerfile for the
 Shiny app, a `docker-compose.yml` that wires the app together with a
-Caddy reverse proxy and a Watchtower auto-updater, and a Caddyfile that
-handles TLS certificate acquisition and basic authentication in about
-a dozen lines. We build a small proof-of-concept app locally, then
-walk it through to a production deployment reachable at a custom
-domain.
+Caddy reverse proxy, and a Caddyfile that handles TLS certificate
+acquisition and basic authentication in about a dozen lines. We build a
+small proof-of-concept app locally, then walk it through to a production
+deployment reachable at a custom domain.
 
 We cover the remainder of Layer 11 (Cloud) of the workflow
 architecture described in [A Workflow Construct for the Modern Data
@@ -95,8 +94,8 @@ Scientist](../wf-construct-overview-anchor/), continuing directly from
    without manual intervention.
 4. Configure Caddy to handle automatic TLS certificate acquisition,
    HTTPS-to-Shiny reverse proxying, and HTTP basic authentication.
-5. Add Watchtower so a pushed image update propagates to the running
-   server without an SSH session.
+5. Add a systemd timer on the server so a promoted image reaches the
+   running app without an SSH session (Step B9).
 
 
 ![A clean workstation poised at the start of a focused deployment
@@ -325,9 +324,9 @@ server.
 
 ## Step 5: docker-compose.yml
 
-Docker Compose wires the Shiny container, the Caddy reverse proxy, and
-a Watchtower auto-updater into a single multi-container application,
-started and stopped as a unit:
+Docker Compose wires the Shiny container and the Caddy reverse proxy
+into a single multi-container application, started and stopped as a
+unit:
 
 ```{r echo=TRUE, eval=FALSE}
 #| code-fold: true
@@ -358,17 +357,6 @@ services:
       - HOST="example.org"
       - EMAIL="admin@example.org"
 
-  watchtower:
-    image: containrrr/watchtower
-    container_name: watchtower
-    restart: always
-    environment:
-      WATCHTOWER_POLL_INTERVAL: 3600
-      WATCHTOWER_CLEANUP: "true"
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-      - /home/ubuntu/.docker/config.json:/config.json
-
 volumes:
   caddy_data:
   caddy_config:
@@ -389,26 +377,18 @@ current documentation or by running it:
 - Caddy does not read `HOST` or `EMAIL` from the environment. The email
   for certificate notices is a global option in the Caddyfile, set here
   with an environment placeholder.
-- Watchtower needs the Docker socket mounted into a container. That gives
-  the container control of the host's Docker, so it is a real security
-  cost, and Method B does not use Watchtower.
+- An earlier version of this file ran Watchtower to apply updates. It
+  needs the Docker socket mounted into a container, which gives that
+  container control of the host's Docker. It also follows one tag and keeps
+  no record of the previous image. I removed it, and Step B9 uses a timer
+  on the host instead.
 :::
 
 The `power1` service exposes port 3838 internally only; it is never
 published to the host directly, only reachable through `caddy`'s
 reverse proxy on the internal Compose network. `caddy` publishes 80
 and 443 to the host, terminates TLS, and forwards to `power1:3838`
-exactly as the Caddyfile specifies. `watchtower` polls the registry
-every hour (`WATCHTOWER_POLL_INTERVAL: 3600`) and, on finding a newer
-image tag than the one currently running, pulls it and restarts the
-`power1` container automatically.
-
-::: {.callout-note}
-Watchtower authenticates to a private registry using the same Docker
-config the host used to log in manually. Mounting
-`~/.docker/config.json` read-only into the Watchtower container gives
-it that credential without duplicating it anywhere.
-:::
+exactly as the Caddyfile specifies.
 
 
 ## Step 6: A Minimal Landing Page
@@ -465,9 +445,8 @@ The app is now available at `https://example.org/power1/`, over
 HTTPS, behind basic authentication, with a certificate that renews
 itself.
 
-A subsequent code change follows a shorter path: build and push a new
-image tag from the workstation, and Watchtower picks it up on the
-server within the polling interval, with no SSH session required:
+A subsequent code change follows a shorter path. Build and push a new
+image tag from the workstation:
 
 ```sh
 docker build -t ghcr.io/<github-username>/power1-shiny:v1.1 \
@@ -475,13 +454,10 @@ docker build -t ghcr.io/<github-username>/power1-shiny:v1.1 \
 docker push ghcr.io/<github-username>/power1-shiny:v1.1
 ```
 
-::: {.callout-tip}
-Watchtower matches on the image reference, not the tag alone. Pushing
-a new tag (`v1.1`) requires updating `docker-compose.yml` on the
-server and re-running `docker compose up -d` once; pushing to the same
-tag (`latest`) lets Watchtower redeploy without any server-side edit,
-at the cost of losing an explicit version history.
-:::
+Then update the tag in `docker-compose.yml` on the server and run
+`docker compose up -d`. The release path in Step B8 does the same with
+immutable tags and a recorded rollback. Step B9 describes how to make
+the server apply a release without anyone connecting to it.
 
 
 # Method B: A Deployment Run and Checked in December 2026 {#method-b}
@@ -493,10 +469,10 @@ executed, and the result of each check is stated. The app is a larger Shiny
 app packaged in an R package, in a private repository, with its engine
 package in a second private repository. Host names, user names, addresses
 and image names below are placeholders. The aim is a different path from
-Steps 1 to 7: no registry for the first deploy, no Watchtower, one login
+Steps 1 to 7: no registry for the first deploy, one login
 per person, secrets that never enter git, and a staging certificate before
-a production one. Step B8 adds a private registry for later updates; it has
-been written but not run.
+a production one. Step B8 adds a private registry for later updates. I ran
+it on 13 December 2026, and its first run failed at the last step.
 
 ## Step B1: Build a serving image
 
@@ -554,7 +530,10 @@ docker build --platform linux/amd64 -f deploy/Dockerfile \
   -t app:<sha> .
 ```
 
-The build exited 0 and the image was 1.52 GB. The `renv` log opened with a
+The build exited 0 and the image was 1.52 GB. That figure came from
+Docker on the laptop. `docker images` on the server later listed the same
+image as 2.44 GB, so the two tools probably count differently, and I did
+not compare them. The `renv` log opened with a
 notice that `cmake`, `libicu-dev`, `libuv1-dev` and `zlib1g-dev` were
 missing. All packages installed as prebuilt binaries and the image ran, so
 the notice was informational here. A package that the engine loads only at
@@ -566,9 +545,15 @@ package lists only under Suggests. `renv::restore()` installs what the
 lockfile records and nothing else, so the deployed tab would have shown
 'unavailable' for those rows. I added seven records with
 `renv::record()` against the pinned snapshot (the four packages and three
-compiled dependencies) and the diff shows additions only. I have not yet
-rebuilt the image with them, so whether they install as prebuilt binaries is
-unverified.
+compiled dependencies) and the diff shows additions only. The GitHub
+build in Step B8 restored the lockfile with them and finished
+successfully. I did not check whether they arrived as prebuilt binaries,
+and I did not read the Calculator table on the server.
+
+The same build exposed one more lockfile risk. The old pin of the engine
+package lacked a function the app calls, so I edited its entry by hand to a
+newer commit and version. The build restored it, but `renv::snapshot()` did
+not write that entry. I treat it as something to recheck.
 
 ## Step B2: Copy the image without a registry
 
@@ -727,6 +712,11 @@ later, which matches Let's Encrypt's validity period.
 | Same, no login | the same request without credentials | 401 |
 | Certificate survives a restart | `docker compose restart caddy`, count log lines | no new 'certificate obtained' line |
 | Existing site unaffected | request the apex domain | unchanged, HTTP 200 |
+| Port 3838 closed, again | `curl -m 8 http://SERVER:3838` on 14 December | timed out |
+| Login required, again | `curl -sI URL` on 14 December | 401 with a `www-authenticate` header |
+| Certificate | read the issuer and end date with `openssl s_client` | Let's Encrypt, valid to March 2027 |
+| Tokens or hashes in the image history | `docker history --no-trunc` piped to `grep` | no match for token patterns or the bcrypt prefix |
+| Hashes in git | `git grep` over every revision | no full hash, only the text of the prefix in a document |
 
 Pass the credential to `curl` through `-K -` reading from standard
 input, so it does not appear in the process list or the shell history. A
@@ -742,7 +732,13 @@ handful of points on reading this table:
 - The restart check is a count of log lines, not a comparison of the
   certificate's fingerprint before and after.
 - After startup, with one idle session, the app container used about 238
-  MiB and Caddy about 10 MiB.
+  MiB and Caddy about 10 MiB. On 14 December, after the release in Step
+  B8 and some use, the app used about 322 MiB against its 1.2 GB limit.
+- The history search reads the build commands, not the files inside the
+  layers. The files were not scanned.
+- The Caddy log gives the start of the renewal window as 6 February 2027.
+  The certificate ends in March 2027, so the server must be running in
+  between.
 
 ## Step B7: Reset the passwords later
 
@@ -802,11 +798,10 @@ so they sit in that terminal's scrollback and in any log of the session; if
 that record is not private, reset again and deliver the passwords from a
 terminal that is.
 
-## Step B8: A manual release path (written and checked locally, not run)
+## Step B8: A manual release path (run on 13 December 2026)
 
-Copying an image over SSH is slow for a 1.5 GB image. I added a workflow
-that GitHub runs on request, and two small scripts. Nothing here
-has run end to end, and the label says so.
+Copying a 1.5 GB image over SSH is slow. I added a workflow that GitHub
+runs on request, and two small scripts.
 
 - `workflow_dispatch` only, so a push does not deploy. The workflow runs on
   `main`, builds the same serving image for `linux/amd64`, passes the
@@ -825,14 +820,201 @@ has run end to end, and the label says so.
 - The Compose image line became `${IMAGE_REPO:-app}:${TAG}`, so the
   copy-over-SSH path still works.
 
-What I checked: `bash -n` on both scripts, a YAML parse of the workflow,
-`docker compose config` with and without `IMAGE_REPO`, and a run of
-`pull.sh` against a stub `docker` (deploy, deploy, rollback), after which
-`.env` held the values I expected. What I did not check: a workflow run,
-the push to the registry, a pull on the server, or `release.sh` end to end.
-One step needs a person: the server must log in to `ghcr.io` once with a
-classic token that has `read:packages`, and that token then sits on the
-server.
+Before the first run I checked `bash -n` on both scripts, a YAML parse of
+the workflow, `docker compose config` with and without `IMAGE_REPO`, and
+a run of `pull.sh` against a stub `docker`.
+
+**The first run failed at the last step.** The GitHub build finished in
+3 minutes 29 seconds and pushed the image. `release.sh` then ran `pull.sh`
+on the server and stopped with 'No such file or directory' (exit code
+127). The one-time setup of the server had not been done. Three things were
+missing:
+
+- `pull.sh` itself.
+- The new Compose file. The old one still named a local image, so `pull.sh`
+  would have restarted the same image and changed nothing. I believe this,
+  but I did not test it.
+- A login to `ghcr.io`, so the server could not pull a private package.
+
+The site kept serving the old image throughout. The one-time setup, in
+order:
+
+```sh
+scp -i ~/.ssh/server.pem deploy/pull.sh deploy/docker-compose.yml \
+  ubuntu@SERVER:deploy/
+ssh -i ~/.ssh/server.pem ubuntu@SERVER
+docker login ghcr.io -u <github-user>
+```
+
+Save the old Compose file first, in case the new one needs to be undone. The
+login needs a classic personal access token with only the `read:packages`
+scope, created with an expiry date. Paste it at the password prompt. The
+prompt keeps the token out of the shell history, which an `echo` piped into
+`--password-stdin` does not. Docker stores the credential in
+`~/.docker/config.json`, base64 encoded and not encrypted.
+
+Because the image was already published, I ran only the last step on the
+server, `bash ~/deploy/pull.sh <sha>`, and did not rebuild.
+
+The results after the pull:
+
+- `docker compose ps` showed the app on the registry image, up 23 seconds,
+  and Caddy untouched after four days.
+- The app log ended with 'Listening on http://0.0.0.0:3838' and showed no
+  errors.
+- A request without a login returned 401.
+- The site owner then loaded the app in a browser, where it rendered. I
+  did not read the About tab, which shows the build identifier, so the version is
+  inferred from the registry tag and not read from the page.
+- `.env` now records the new tag and `PREV_IMAGE`, so one command can undo
+  the release.
+
+I did not run `pull.sh --rollback`, so it is untested against a real
+server. The token on the server expires on the date chosen when it was
+created. After that, the next pull fails with a 'denied' error. The
+running containers keep serving.
+
+## Step B9: Update automatically with a timer on the server (drafted, checked only against stubs)
+
+Step B8 still needs a person to run `release.sh`. This step lets the server
+notice a new release by itself. It replaces the Watchtower container used in
+Steps 1 to 7. The files below are drafts. They are not in the repository
+and not installed. I parsed the workflow as YAML and ran `poll.sh` against
+stand-ins for `docker` and `pull.sh` in four cases: the tag unchanged, a new
+tag, a `.hold` file present, and a missing revision label. It did what is
+described below in each case. I did not run the workflow, load the units into
+systemd or test against a real registry, so the rest is expected behavior and
+not an observation.
+
+The design has three parts:
+
+- The build workflow starts only after the check workflow succeeds on `main`.
+  After it pushes the immutable `<sha>` tag, it points a moving tag, here
+  `stable`, at the same image. The moving tag changes only when the build
+  and the checks both passed.
+- A script on the server, `poll.sh`, asks the registry which image `stable`
+  holds, reads its revision label, and runs the existing `pull.sh` when
+  that differs from the running tag. Rollback and the recorded previous
+  image therefore keep working.
+- A systemd timer runs `poll.sh` every five minutes. The server opens no new
+  port and no container receives the Docker socket.
+
+The workflow changes are a new trigger and one new step. GitHub documents
+that a `workflow_run` workflow must be on the default branch, and that
+`GITHUB_SHA` then names the default branch's latest commit and not the
+commit that was checked. The job therefore reads the commit from the event.
+I read this in the documentation and have not run it:
+
+```yaml
+on:
+  workflow_run:
+    workflows: ['R Package Check']
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  image:
+    if: github.event_name == 'workflow_dispatch' ||
+        github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    env:
+      SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SHA }}
+      # login and build-push steps as in Step B8, tagged with ${SHA::7}
+      - name: Promote
+        run: |
+          docker buildx imagetools create \
+            --tag ghcr.io/<owner>/<repo>:stable \
+            ghcr.io/<owner>/<repo>:${SHA::7}
+```
+
+The server script. Make it executable with `chmod +x poll.sh`, because
+`pull.sh` was copied without that bit:
+
+```sh
+#!/bin/bash
+# Runs ON THE SERVER from ~/deploy, started by the timer.
+set -euo pipefail
+cd "$(dirname "$0")"
+[ ! -e .hold ] || exit 0
+repo=ghcr.io/<owner>/<repo>
+docker pull -q "$repo:stable" > /dev/null
+rev=$(docker image inspect "$repo:stable" \
+  --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')
+tag=${rev:0:7}
+[ -n "$tag" ] || { echo 'stable has no revision label' >&2; exit 1; }
+current=$(grep '^TAG=' .env | cut -d= -f2)
+[ "$tag" != "$current" ] || exit 0
+bash ./pull.sh "$tag"
+```
+
+The two systemd units, saved as `/etc/systemd/system/app-poll.service` and
+`/etc/systemd/system/app-poll.timer`:
+
+```ini
+[Unit]
+Description=Apply the promoted app image
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+User=ubuntu
+ExecStart=/home/ubuntu/deploy/poll.sh
+```
+
+```ini
+[Unit]
+Description=Poll for a promoted app image
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+RandomizedDelaySec=30
+
+[Install]
+WantedBy=timers.target
+```
+
+Enable the timer once, and read its log with `journalctl`:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now app-poll.timer
+systemctl list-timers app-poll.timer
+journalctl -u app-poll.service -n 20
+```
+
+Five points about this design, none of them tested on a real server:
+
+- **Rollback needs a pause.** Without one, the timer would redeploy `stable`
+  a few minutes after `pull.sh --rollback`. The script skips its work while
+  a file named `.hold` exists. Create it before a rollback with
+  `touch ~/deploy/.hold`, and remove it to resume updates.
+- **There is no health check.** `pull.sh` starts the new container and
+  returns. A release that builds but fails to start would replace the
+  working app, and the timer would not notice. A check that waits for the
+  app to answer, then runs the rollback, is the first addition I would make.
+- **The delay is up to five minutes and half a minute of jitter**, on top of
+  the build time. The five-minute interval is an assumption and not a tuned
+  value.
+- **The server needs the registry token it already has for Step B8.** If the
+  token expires, the unit fails and the app keeps running the old image. The
+  failure shows only in `systemctl status` and the journal.
+- **The check gate is only as good as the checks.** A green `R Package Check`
+  shows that the package builds and its tests pass. It does not show that
+  the deployed app looks right.
+
+To confirm the design, I would run these checks in order: dispatch a build
+and watch `stable` move; run `poll.sh` by hand and confirm it calls
+`pull.sh` once and then does nothing; start the timer and confirm one
+deployment within about six minutes of a promoted build; create `.hold` and
+confirm that nothing changes; push a commit whose check fails and confirm
+that `stable` stays where it was.
 
 ## What Method B does not show
 
@@ -841,16 +1023,21 @@ server.
 - Two people running simulations at the same time. R is single-threaded, so
   the app starts long computations in a background process, but responsiveness
   under load was not measured.
-- A search of the repository and the image layers for the hashes and
-  passwords. The hashes were written only to an ignored file, but the search
-  itself was not run.
+- A search of the files inside the image layers for the hashes and
+  passwords. I searched the build history and every git revision, and found
+  nothing, but the layer files were not scanned.
 - Automatic redeploy after a passing CI run. Step B8 is a manual release
-  path, written and checked locally but never run end to end, and it is not
-  automatic: a person dispatches it. Pulling a private image from GitHub's
-  registry needs a classic personal access token, which cannot be limited
-  to one repository, and that token would sit on the server.
-- An image build with the lockfile that now includes the reference-method
-  packages (Step B1).
+  path, and a person dispatches it. Step B9 describes a timer that would
+  remove that step, and I have not run it. Pulling a private image from
+  GitHub's registry needs a classic personal access token, which cannot
+  be limited to one repository, and that token sits on the server.
+- A rollback. `pull.sh --rollback` was written and tested only against a
+  stub.
+- The deployed app's own pages. I did not read the About tab or the
+  Calculator table on the server.
+- Request logging. Caddy wrote start-up and certificate lines but no request
+  lines, so I cannot count failed logins (see the last two items under
+  Things to Watch Out For).
 - Any claim about the app's statistical results. The deployment shows
   that the app serves and that each analysis engine runs, not that its
   output is correct.
@@ -862,6 +1049,8 @@ server.
 | Task | Command |
 |:--------|:-------|
 | Rebuild and push a new image | `docker build ... && docker push ...` |
+| Release the current `main` | `bash deploy/release.sh SERVER_IP` (Step B8) |
+| Undo the last release | `ssh SERVER 'bash ~/deploy/pull.sh --rollback'` (not yet run) |
 | Check running containers | `ssh example.org "docker compose ps"` |
 | Tail Caddy logs | `ssh example.org "docker compose logs -f caddy"` |
 | Force an immediate redeploy | `ssh example.org "docker compose pull && docker compose up -d"` |
@@ -891,9 +1080,9 @@ server.
    is copied correctly; a single mistyped character produces a silent
    authentication failure with no useful error message.
 
-5. **Watchtower needs read access to the registry credentials, not
-   write access.** Mount `config.json` read-only; Watchtower only
-   pulls images, never pushes them.
+5. **Do not mount the Docker socket into a container.** Tools such as
+   Watchtower need it. Access to the socket is equivalent to root on the
+   host, so Step B9 uses a timer that runs on the host instead.
 
 6. **`docker-compose.yml` and the Caddyfile both hardcode the domain
    name.** Renaming the domain requires editing both files and
@@ -918,6 +1107,15 @@ server.
    The `-k` flag on `curl` is needed only while the staging certificate
    is in place, and a request that works without `-k` shows the trusted
    production certificate is serving.
+
+10. **Caddy writes no access log by default.** On the deployed server the
+    log held start-up and certificate lines and no request lines. To review
+    failed logins, add a `log` directive to the site block first. I have
+    not added one.
+
+11. **A classic token on the server expires.** Set the expiry when you
+    create it and write the date down. After that, `pull.sh` fails with a
+    'denied' error while the running containers keep serving.
 
 
 # Uninstall / Rollback
@@ -969,8 +1167,9 @@ deployment.](media/images/ambiance3.jpg){.img-fluid height=3.5in}
 - `docker compose` treats a multi-container application as a single
   deployable unit, with `up`, `down`, `pull`, and `logs` operating
   across all defined services at once.
-- Watchtower turns 'push an image, redeploy manually' into 'push an
-  image,' removing the SSH step from routine updates.
+- A timer on the server that runs the release script would turn 'build,
+  then connect and redeploy' into 'build', at the cost of a polling delay
+  (Step B9, drafted and not run on a server).
 
 **Gotchas and Pitfalls:**
 
@@ -979,9 +1178,8 @@ deployment.](media/images/ambiance3.jpg){.img-fluid height=3.5in}
   forget to revert.
 - A DNS record that has not propagated yet silently blocks
   certificate issuance rather than producing an obvious error.
-- Watchtower's polling interval means a redeploy is not instantaneous;
-  a one-hour interval, appropriate for most projects, is too slow for
-  same-day iteration during active development.
+- A polling timer means a release is not instantaneous. The five-minute
+  interval in Step B9 is an assumption and not a measured choice.
 
 
 ## Limitations
@@ -997,18 +1195,19 @@ deployment.](media/images/ambiance3.jpg){.img-fluid height=3.5in}
 - The domain name and the registry image reference are both hardcoded
   in two separate files, which does not scale past one or two
   deployments without templating.
-- Watchtower's polling model introduces deployment latency and, when
-  pointed at a mutable tag, loses the explicit version history that a
-  pinned tag provides.
+- The timer in Step B9 adds up to its polling interval of delay. The moving
+  `stable` tag keeps no history of its own, so the immutable `<sha>` tags
+  are the version record.
 
 
 ## Opportunities for Improvement
 
 1. Move the domain name and image reference into a single `.env` file
    referenced by both `docker-compose.yml` and a templated Caddyfile.
-2. Replace polling-based Watchtower with a GitHub Actions workflow
-   that pushes a new image and then triggers an SSH-based redeploy
-   directly, removing the up-to-one-hour delay.
+2. Add a health check to `poll.sh` that rolls back a release that does not
+   start. If push-based deployment is preferred, GitHub OIDC with AWS
+   Systems Manager Run Command avoids both inbound SSH and a polling delay,
+   at the cost of an IAM role and an instance profile.
 3. Add a `HEALTHCHECK` to the Shiny Dockerfile so Compose can detect
    and restart a hung container automatically.
 4. Evaluate ShinyProxy for deployments that need to host more than one
@@ -1023,17 +1222,17 @@ Getting a Shiny app from 'runs on my laptop' to 'reachable at a secure
 URL' comes down to three configuration files sitting next to the
 application code: a Dockerfile that packages the app, a Caddyfile that
 handles TLS and authentication in about a dozen lines, and a
-`docker-compose.yml` that wires the two together with an
-auto-updater. None of the three files is long; the value is in how
-cleanly they separate concerns.
+`docker-compose.yml` that wires the two together. None of the three files
+is long; the value is in how cleanly they separate concerns.
 
 In conclusion, four points merit emphasis. First, the reverse proxy,
 not the application container, is the correct place for TLS
 termination and authentication, which keeps the Dockerfile focused
 purely on the application. Second, Caddy's automatic HTTPS removes an
 entire category of manual certificate management that used to require
-a separate tool. Third, Watchtower converts routine updates into a
-single `docker push`, eliminating the SSH step for the common case.
+a separate tool. Third, a timer on the server can apply routine
+updates after the checks pass, which removes the SSH step. Step B9
+describes it, and I have not run it.
 Fourth, this three-file pattern generalizes past a single power
 calculator: any containerized Shiny app can reuse the same Caddyfile
 and Compose structure with only the image reference and domain
@@ -1059,7 +1258,7 @@ changed.
 
 - [Caddy Documentation](https://caddyserver.com/docs/)
 - [Docker Compose File Reference](https://docs.docker.com/compose/compose-file/)
-- [Watchtower Documentation](https://containrrr.dev/watchtower/)
+- [systemd.timer manual](https://www.freedesktop.org/software/systemd/man/latest/systemd.timer.html)
 - [Let's Encrypt: How It Works](https://letsencrypt.org/how-it-works/)
 - [ShinyProxy](https://www.shinyproxy.io/)
 
@@ -1075,8 +1274,8 @@ changed.
 | Caddy, Steps 1 to 7 | 2.6.4-alpine (not re-run; see below) |
 | Caddy, Method B | 2.11-alpine |
 | Docker, Compose (server, Method B) | Docker 29.10.1, Compose v5.8.1 |
-| Watchtower | not used in Method B |
-| Last verified | Steps 1 to 7: not re-run; Method B: 2026-12-09 |
+| Timer updater (Step B9) | drafted, stub-tested only |
+| Last verified | Steps 1 to 7: not re-run; Method B: 2026-12-09, checks repeated 2026-12-14 |
 
 ::: {.callout-important}
 **Status.** The sections up to Step 7 are adapted from a deployment I ran
@@ -1086,8 +1285,10 @@ credentials replaced by `example.org` placeholders. Those steps have not
 been re-run end to end, and several details are marked out of date above.
 [Method B](#method-b) records a different deployment, run on 9 December
 2026 against a fresh server, with a result stated for each command. It
-does not use Watchtower, and its first deploy uses no registry; the
-registry path in Step B8 has not been run.
+does not use Watchtower, and its first deploy uses no registry. Step B9
+describes a timer in Watchtower's place, which I have not run. The registry
+path in Step B8 was run on 13 December 2026, after a failed first attempt
+that the step describes.
 :::
 
 To reproduce the deployment from scratch:
